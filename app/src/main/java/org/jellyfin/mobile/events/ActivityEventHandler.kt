@@ -124,13 +124,14 @@ class ActivityEventHandler(
             }
             is ActivityEvent.CastMessage -> {
                 val action = event.action
+                val requestId = event.requestId
                 chromecast.execute(
                     action,
                     event.args,
                     object : JavascriptCallback() {
                         override fun callback(keep: Boolean, err: String?, result: String?) {
                             webappFunctionChannel.call(
-                                """window.NativeShell.castCallback("$action", $keep, $err, $result);""",
+                                """window.NativeShell.castCallback(${org.json.JSONObject.quote(requestId)}, $keep, $err, $result);""",
                             )
                         }
                     },

@@ -32,7 +32,7 @@ final class ChromecastUtilities {
     /**
      * Stores a cache of the queueItems for building Media Objects.
      */
-    private static JSONArray queueItems = null;
+    private static JSONArray queueItems = new JSONArray();
 
     private ChromecastUtilities() {
         //not called
@@ -498,7 +498,7 @@ final class ChromecastUtilities {
             if (idleReason != null) {
                 out.put("idleReason", idleReason);
             }
-            out.put("items", items);
+            out.put("items", items == null ? new JSONArray() : items);
             out.put("isAlive", mediaStatus.getPlayerState() != MediaStatus.PLAYER_STATE_IDLE);
             //out.put("liveSeekableRange",);
             out.put("loadingItemId", mediaStatus.getLoadingItemId());

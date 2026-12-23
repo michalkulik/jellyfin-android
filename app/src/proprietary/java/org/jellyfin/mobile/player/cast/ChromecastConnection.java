@@ -1,11 +1,11 @@
 package org.jellyfin.mobile.player.cast;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -57,6 +57,11 @@ public class ChromecastConnection {
      * Lifetime variable.
      */
     private SessionListener newConnectionListener;
+    private boolean connectionPending = false;
+    @Nullable
+    private MediaRouteChooserDialog chooserDialog;
+    @Nullable
+    private RequestSessionCallback pendingRequestCallback;
 
     /**
      * The Listener callback.
@@ -69,16 +74,39 @@ public class ChromecastConnection {
     @NonNull
     private String appId;
 
-    // Fires for every session end, whoever caused it - our own endSession() or the chromecast receiver (idle timeout, TV home, etc.)
+    // Fires for every session change, whoever caused it - our own connection request, the Cast SDK
+    // auto-joining a running session, or the receiver ending the session (idle timeout, TV home, etc.).
     // Status must be "stopped", the only value chrome.cast.js reports as dead,
-    // so jellyfin-web correctly drops the player instead of staying "connected"
+    // so jellyfin-web correctly drops the player instead of staying "connected".
     private final SessionListener sessionListener = new SessionListener() {
         @Override
+        public void onSessionStarted(@NonNull CastSession castSession, @NonNull String sessionId) {
+            if (!connectionPending && !chromecastSession.isCurrentSession(castSession)) {
+                attachAndNotifySession(castSession);
+            }
+        }
+
+        @Override
+        public void onSessionResumed(@NonNull CastSession castSession, boolean wasSuspended) {
+            if (!connectionPending && !chromecastSession.isCurrentSession(castSession)) {
+                attachAndNotifySession(castSession);
+            }
+        }
+
+        @Override
         public void onSessionEnded(@NonNull CastSession castSession, int error) {
-            chromecastSession.setSession(null);
-            listener.onSessionEnd(ChromecastUtilities.createSessionObject(castSession, "stopped"));
+            // Ignore a stale session ending after a new session was already started.
+            if (chromecastSession.isCurrentSession(castSession) || !chromecastSession.hasSession()) {
+                chromecastSession.setSession(null);
+                listener.onSessionEnd(ChromecastUtilities.createSessionObject(castSession, "stopped"));
+            }
         }
     };
+
+    private void attachAndNotifySession(@NonNull CastSession castSession) {
+        chromecastSession.setSession(castSession);
+        listener.onSessionRejoin(ChromecastUtilities.createSessionObject(castSession));
+    }
 
     /**
      * Constructor.
@@ -138,6 +166,21 @@ public class ChromecastConnection {
                 // Tell the client that initialization was a success
                 callback.success();
 
+                // Rejoin an already connected session immediately instead of relying on a route
+                // scan event, which does not fire in every situation (for example auto-join after
+                // the app was in the background).
+                CastSession currentSession = getSessionManager().getCurrentCastSession();
+                if (currentSession != null && currentSession.isConnected()) {
+                    attachAndNotifySession(currentSession);
+                } else {
+                    // Session object can be stale (e.g. receiver-side timeout while backgrounded)
+                    // Let the client know it's dead explicitly
+                    if (chromecastSession.hasSession()) {
+                        chromecastSession.setSession(null);
+                    }
+                    listener.onSessionEnd(ChromecastUtilities.createSessionObject(currentSession, "stopped"));
+                }
+
                 // Check if there is any available receivers for 5 seconds
                 startRouteScan(5000L, new ScanCallback() {
                     @Override
@@ -149,18 +192,6 @@ public class ChromecastConnection {
                             stopRouteScan(this, null);
                             // Let the client know a receiver is available
                             listener.onReceiverAvailableUpdate(true);
-                            // Since we have a receiver we may also have an active session
-                            CastSession session = getSessionManager().getCurrentCastSession();
-                            // If we do have a session
-                            if (session != null && session.isConnected()) {
-                                // Let the client know
-                                chromecastSession.setSession(session);
-                                listener.onSessionRejoin(ChromecastUtilities.createSessionObject(session));
-                            } else {
-                                // Session object can be stale (e.g. receiver-side timeout while backgrounded)
-                                // Let the client know it's dead explicitly
-                                listener.onSessionEnd(ChromecastUtilities.createSessionObject(session, "stopped"));
-                            }
                         }
                     }
                 }, null);
@@ -282,12 +313,22 @@ public class ChromecastConnection {
                 // Feed current routes into scan so that it can retry.
                 // If route is there, it will try to join,
                 // if not, it should wait for the scan to find the route
-                scan.onRouteUpdate(Objects.requireNonNull(getMediaRouter()).getRoutes());
+                MediaRouter mediaRouter = getMediaRouter();
+                if (mediaRouter != null) {
+                    scan.onRouteUpdate(mediaRouter.getRoutes());
+                }
             };
+            Runnable scheduleRetry = () -> handler.postDelayed(() -> {
+                if (sentResult[0] || activity == null) {
+                    return;
+                }
+                retry.run();
+            }, 750L);
 
             Function<JSONObject, Void> sendErrorResult = message -> {
                 if (!sentResult[0]) {
                     sentResult[0] = true;
+                    clearConnectionListener();
                     stopRouteScan(scan, null);
                     callback.onError(message);
                 }
@@ -297,6 +338,9 @@ public class ChromecastConnection {
             listenForConnection(new ConnectionCallback() {
                 @Override
                 public void onJoin(JSONObject jsonSession) {
+                    if (sentResult[0]) {
+                        return;
+                    }
                     sentResult[0] = true;
                     stopRouteScan(scan, null);
                     callback.onJoin(jsonSession);
@@ -305,25 +349,28 @@ public class ChromecastConnection {
                 @Override
                 public boolean onSessionStartFailed(int errorCode) {
                     if (errorCode == 7 || errorCode == 15) {
-                        // It network or timeout error retry
-                        retry.run();
-                        return false;
-                    } else {
-                        sendErrorResult.apply(ChromecastUtilities.createError("session_error",
-                            "Failed to start session with error code: " + errorCode));
-                        return true;
+                        // Network or timeout error: back off and retry instead of hammering
+                        // the Cast SDK from inside its own failure callback.
+                        if (retries[0] < 5) {
+                            retries[0]++;
+                            scheduleRetry.run();
+                            return false;
+                        }
                     }
+                    sendErrorResult.apply(ChromecastUtilities.createError("session_error",
+                        "Failed to start session with error code: " + errorCode));
+                    return true;
                 }
 
                 @Override
                 public boolean onSessionEndedBeforeStart(int errorCode) {
                     if (retries[0] < 10) {
                         retries[0]++;
-                        retry.run();
+                        scheduleRetry.run();
                         return false;
                     } else {
                         sendErrorResult.apply(ChromecastUtilities.createError("session_error",
-                            "Failed to to join existing route (" + routeId + ") " + retries[0] + 1 + " times before giving up."));
+                            "Failed to join existing route (" + routeId + ") " + (retries[0] + 1) + " times before giving up."));
                         return true;
                     }
                 }
@@ -355,39 +402,86 @@ public class ChromecastConnection {
      *                 or callback.error if an error occurred or if the dialog was dismissed
      */
     public void requestSession(RequestSessionCallback callback) {
+        if (activity == null) {
+            callback.onCancel();
+            return;
+        }
         activity.runOnUiThread(() -> {
-            CastSession session = getSession();
-            if (session == null || !session.isConnected()) {
-                // show the "choose a connection" dialog
-
-                // Add the connection listener callback
-                listenForConnection(callback);
-
-                // Create the dialog
-                // TODO accept theme as a config.xml option
-                MediaRouteChooserDialog builder = new MediaRouteChooserDialog(activity, R.style.AppTheme);
-                builder.setRouteSelector(new MediaRouteSelector.Builder()
-                    .addControlCategory(CastMediaControlIntent.categoryForCast(appId))
-                    .build());
-                builder.setCanceledOnTouchOutside(true);
-                builder.setOnCancelListener(dialog -> {
-                    getSessionManager().removeSessionManagerListener(newConnectionListener, CastSession.class);
-                    callback.onCancel();
-                });
-                builder.show();
-            } else {
-                // We are are already connected, so show the "connection options" Dialog
-                AlertDialog.Builder builder = new AlertDialog.Builder(activity);
-                if (session.getCastDevice() != null) {
-                    builder.setTitle(session.getCastDevice().getFriendlyName());
-                }
-                builder.setOnDismissListener(dialog -> callback.onCancel());
-                builder.setPositiveButton("Stop Casting", (dialog, which) ->
-                    endSession(true, null)
-                );
-                builder.show();
+            if (activity == null) {
+                callback.onCancel();
+                return;
             }
+            CastSession session = getSession();
+            if (session != null && session.isConnected()) {
+                // Already connected (for example after the web page reloaded or the app was
+                // reopened). Return the running session so the web client can join it instead of
+                // showing a "Stop Casting" dialog that never resolves the request.
+                if (pendingRequestCallback != null && pendingRequestCallback != callback) {
+                    RequestSessionCallback previous = pendingRequestCallback;
+                    pendingRequestCallback = null;
+                    previous.onCancel();
+                }
+                pendingRequestCallback = null;
+                chromecastSession.setSession(session);
+                callback.onJoin(ChromecastUtilities.createSessionObject(session));
+                return;
+            }
+            if (session != null) {
+                // A stale, disconnected session can block starting a new one.
+                getSessionManager().endCurrentSession(false);
+            }
+
+            // Cancel a previous chooser and its waiting callback instead of leaving it hanging.
+            if (chooserDialog != null && chooserDialog.isShowing()) {
+                chooserDialog.cancel();
+            }
+            if (pendingRequestCallback != null) {
+                RequestSessionCallback previous = pendingRequestCallback;
+                pendingRequestCallback = null;
+                previous.onCancel();
+            }
+
+            // Add the connection listener callback and remember it so it can be cancelled.
+            pendingRequestCallback = callback;
+            listenForConnection(callback, session);
+
+            // Create the dialog
+            // TODO accept theme as a config.xml option
+            MediaRouteChooserDialog dialog = new MediaRouteChooserDialog(activity, R.style.AppTheme);
+            dialog.setRouteSelector(new MediaRouteSelector.Builder()
+                .addControlCategory(CastMediaControlIntent.categoryForCast(appId))
+                .build());
+            dialog.setCanceledOnTouchOutside(true);
+            dialog.setOnCancelListener(d -> {
+                if (chooserDialog == d) {
+                    chooserDialog = null;
+                }
+                if (pendingRequestCallback == callback) {
+                    pendingRequestCallback = null;
+                }
+                connectionPending = false;
+                if (newConnectionListener != null) {
+                    getSessionManager().removeSessionManagerListener(newConnectionListener, CastSession.class);
+                    newConnectionListener = null;
+                }
+                callback.onCancel();
+            });
+            dialog.setOnDismissListener(d -> {
+                if (chooserDialog == d) {
+                    chooserDialog = null;
+                }
+            });
+            chooserDialog = dialog;
+            dialog.show();
         });
+    }
+
+    private void clearConnectionListener() {
+        connectionPending = false;
+        if (newConnectionListener != null) {
+            getSessionManager().removeSessionManagerListener(newConnectionListener, CastSession.class);
+            newConnectionListener = null;
+        }
     }
 
     /**
@@ -396,31 +490,74 @@ public class ChromecastConnection {
      * @param callback calls callback.success when we have joined, or callback.error if an error occurred
      */
     private void listenForConnection(ConnectionCallback callback) {
+        listenForConnection(callback, null);
+    }
+
+    /**
+     * Must be called from the main thread.
+     *
+     * @param ignoredSession optional stale session that was just ended and whose end event should
+     *                       not fail the new connection attempt
+     */
+    private void listenForConnection(ConnectionCallback callback, @Nullable CastSession ignoredSession) {
         // We should only ever have one of these listeners active at a time, so remove previous
-        getSessionManager().removeSessionManagerListener(newConnectionListener, CastSession.class);
-        newConnectionListener = new SessionListener() {
-            @Override
-            public void onSessionStarted(@NonNull CastSession castSession, @NonNull String sessionId) {
+        if (newConnectionListener != null) {
+            getSessionManager().removeSessionManagerListener(newConnectionListener, CastSession.class);
+            newConnectionListener = null;
+        }
+        connectionPending = true;
+        SessionListener connectionListener = new SessionListener() {
+            private void finish() {
+                connectionPending = false;
+                if (pendingRequestCallback == callback) {
+                    pendingRequestCallback = null;
+                }
+                if (newConnectionListener == this) {
+                    newConnectionListener = null;
+                }
                 getSessionManager().removeSessionManagerListener(this, CastSession.class);
+                if (chooserDialog != null) {
+                    MediaRouteChooserDialog dialog = chooserDialog;
+                    chooserDialog = null;
+                    dialog.dismiss();
+                }
+            }
+
+            private void join(CastSession castSession) {
+                finish();
                 chromecastSession.setSession(castSession);
                 callback.onJoin(ChromecastUtilities.createSessionObject(castSession));
             }
 
             @Override
+            public void onSessionStarted(@NonNull CastSession castSession, @NonNull String sessionId) {
+                join(castSession);
+            }
+
+            @Override
+            public void onSessionResumed(@NonNull CastSession castSession, boolean wasSuspended) {
+                join(castSession);
+            }
+
+            @Override
             public void onSessionStartFailed(@NonNull CastSession castSession, int errCode) {
                 if (callback.onSessionStartFailed(errCode)) {
-                    getSessionManager().removeSessionManagerListener(this, CastSession.class);
+                    finish();
                 }
             }
 
             @Override
             public void onSessionEnded(@NonNull CastSession castSession, int errCode) {
+                if (ignoredSession != null && ignoredSession.equals(castSession)) {
+                    return;
+                }
                 if (callback.onSessionEndedBeforeStart(errCode)) {
-                    getSessionManager().removeSessionManagerListener(this, CastSession.class);
+                    finish();
                 }
             }
         };
-        getSessionManager().addSessionManagerListener(newConnectionListener, CastSession.class);
+        newConnectionListener = connectionListener;
+        getSessionManager().addSessionManagerListener(connectionListener, CastSession.class);
     }
 
     /**
@@ -463,17 +600,23 @@ public class ChromecastConnection {
             // added callback to remove to stop the scan.
             callback.onFilteredRouteUpdate();
 
-            if (timeout != null) {
+            if (timeout != null && !callback.isStopped()) {
                 // remove the callback after timeout ms, and notify caller
-                handler.postDelayed(() -> {
-                    // And stop the scan for routes
-                    // MediaRouter should never be null, since all callbacks are be removed in destroy()
-                    Objects.requireNonNull(getMediaRouter()).removeCallback(callback);
-                    // Notify
+                Runnable timeoutRunnable = () -> {
+                    if (callback.isStopped()) {
+                        return;
+                    }
+                    callback.stop();
+                    MediaRouter router = getMediaRouter();
+                    if (router != null) {
+                        router.removeCallback(callback);
+                    }
                     if (onTimeout != null) {
                         onTimeout.run();
                     }
-                }, timeout);
+                };
+                // Associate the timeout with the scan callback so stopRouteScan() can cancel it.
+                handler.postAtTime(timeoutRunnable, callback, SystemClock.uptimeMillis() + timeout);
             }
         });
     }
@@ -497,6 +640,8 @@ public class ChromecastConnection {
             if (mediaRouter != null) {
                 mediaRouter.removeCallback(callback);
             }
+            // Cancel a pending timeout posted for this scan so it cannot fire later.
+            handler.removeCallbacksAndMessages(callback);
             if (completionCallback != null) {
                 completionCallback.run();
             }
@@ -510,26 +655,63 @@ public class ChromecastConnection {
      * @param callback    called with .success or .error depending on the initial result
      */
     void endSession(boolean stopCasting, JavascriptCallback callback) {
+        if (activity == null) {
+            if (callback != null) {
+                callback.success();
+            }
+            return;
+        }
         activity.runOnUiThread(new Runnable() {
             public void run() {
+                CastSession currentSession = getSession();
+                if (currentSession == null || !currentSession.isConnected()) {
+                    if (callback != null) {
+                        callback.success();
+                    }
+                    return;
+                }
                 // sessionListener reports the end to JS, this one just resolves the caller
-                getSessionManager().addSessionManagerListener(new SessionListener() {
+                final SessionListener endListener = new SessionListener() {
                     @Override
                     public void onSessionEnded(@NonNull CastSession castSession, int error) {
+                        handler.removeCallbacksAndMessages(this);
                         getSessionManager().removeSessionManagerListener(this, CastSession.class);
                         if (callback != null) {
                             callback.success();
                         }
                     }
-                }, CastSession.class);
-
+                };
+                // Never leave the web client waiting if the Cast SDK does not deliver onSessionEnded.
+                handler.postAtTime(() -> {
+                    getSessionManager().removeSessionManagerListener(endListener, CastSession.class);
+                    if (callback != null) {
+                        callback.success();
+                    }
+                }, endListener, SystemClock.uptimeMillis() + 3000L);
+                getSessionManager().addSessionManagerListener(endListener, CastSession.class);
                 getSessionManager().endCurrentSession(stopCasting);
             }
         });
     }
 
     public void destroy() {
-        getSessionManager().removeSessionManagerListener(newConnectionListener, CastSession.class);
+        if (chooserDialog != null) {
+            try {
+                chooserDialog.dismiss();
+            } catch (RuntimeException ignored) {
+            }
+            chooserDialog = null;
+        }
+        if (pendingRequestCallback != null) {
+            RequestSessionCallback callback = pendingRequestCallback;
+            pendingRequestCallback = null;
+            callback.onCancel();
+        }
+        connectionPending = false;
+        if (newConnectionListener != null) {
+            getSessionManager().removeSessionManagerListener(newConnectionListener, CastSession.class);
+            newConnectionListener = null;
+        }
         getSessionManager().removeSessionManagerListener(sessionListener, CastSession.class);
         handler.removeCallbacksAndMessages(null);
         activity = null;
@@ -663,6 +845,10 @@ public class ChromecastConnection {
          */
         void stop() {
             stopped = true;
+        }
+
+        boolean isStopped() {
+            return stopped;
         }
 
         private void onFilteredRouteUpdate() {

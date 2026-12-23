@@ -804,7 +804,11 @@ chrome.cast.Session.prototype.removeUpdateListener = function (listener) {
  * @param {function} listener  The listener to add.
  */
 chrome.cast.Session.prototype.addMessageListener = function (namespace, listener) {
-    execute('addMessageListener', namespace);
+    execute('addMessageListener', namespace, function (err) {
+        if (err) {
+            console.error('Failed to add message listener for namespace', namespace, err);
+        }
+    });
     this.on('message:' + namespace, listener);
 };
 
@@ -1351,11 +1355,11 @@ execute('setup', function (err, args) {
             }
         },
         MEDIA_UPDATE: function (media) {
-            if (!_session) {
+            if (!_session || !media) {
                 return;
             }
             _session._updateMedia(media);
-            _session._emitMediaUpdated(media ? !!media.isAlive : false);
+            _session._emitMediaUpdated(!!media.isAlive);
         },
         MEDIA_LOAD: function (media) {
             if (_session) {

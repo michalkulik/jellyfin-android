@@ -227,8 +227,8 @@ class NativeInterface(private val context: Context) : KoinComponent {
     }
 
     @JavascriptInterface
-    fun execCast(action: String, args: String) {
-        emitEvent(ActivityEvent.CastMessage(action, JSONArray(args)))
+    fun execCast(action: String, args: String, requestId: String) {
+        emitEvent(ActivityEvent.CastMessage(action, JSONArray(args), requestId))
     }
 
     @Suppress("NOTHING_TO_INLINE")

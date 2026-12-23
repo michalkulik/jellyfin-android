@@ -12,7 +12,6 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Type;
 import java.util.List;
@@ -81,11 +80,11 @@ public final class Chromecast implements IChromecast {
 
                 @Override
                 public void onMediaUpdate(JSONObject jsonMedia) {
-                    JSONArray out = new JSONArray();
-                    if (jsonMedia != null) {
-                        out.put(jsonMedia);
+                    if (jsonMedia == null) {
+                        // An empty MEDIA_UPDATE makes the web client believe that playback stopped.
+                        return;
                     }
-                    sendEvent("MEDIA_UPDATE", out);
+                    sendEvent("MEDIA_UPDATE", new JSONArray().put(jsonMedia));
                 }
 
                 @Override
@@ -108,55 +107,91 @@ public final class Chromecast implements IChromecast {
         try {
             Method[] list = this.getClass().getMethods();
             Method methodToExecute = null;
+            Object[] variableArgs = null;
             for (Method method : list) {
-                if (method.getName().equals(action)) {
-                    Type[] types = method.getGenericParameterTypes();
-                    // +1 is the cbContext
-                    if (args.length() + 1 == types.length) {
-                        boolean isValid = true;
-                        for (int i = 0; i < args.length(); i++) {
-                            // Handle null/undefined arguments
-                            if (JSONObject.NULL.equals(args.get(i))) {
-                                continue;
-                            }
-                            Class arg = args.get(i).getClass();
-                            if (types[i] != arg) {
-                                isValid = false;
-                                break;
-                            }
-                        }
-                        if (isValid) {
-                            methodToExecute = method;
-                            break;
-                        }
+                if (!method.getName().equals(action)) {
+                    continue;
+                }
+                Type[] types = method.getGenericParameterTypes();
+                // +1 is the cbContext
+                if (args.length() + 1 != types.length) {
+                    continue;
+                }
+                Object[] candidateArgs = new Object[types.length];
+                boolean isValid = true;
+                boolean exactMatch = true;
+                for (int i = 0; i < args.length(); i++) {
+                    Object arg = args.isNull(i) ? null : args.get(i);
+                    if (arg != null && !types[i].equals(arg.getClass())) {
+                        exactMatch = false;
+                    }
+                    Object converted = coerceArgument(arg, types[i]);
+                    if (arg != null && converted == null) {
+                        isValid = false;
+                        break;
+                    }
+                    candidateArgs[i] = converted;
+                }
+                if (isValid) {
+                    methodToExecute = method;
+                    variableArgs = candidateArgs;
+                    // Prefer an exact match if another overload matches after numeric coercion.
+                    if (exactMatch) {
+                        break;
                     }
                 }
             }
-            if (methodToExecute != null) {
-                Type[] types = methodToExecute.getGenericParameterTypes();
-                Object[] variableArgs = new Object[types.length];
-                for (int i = 0; i < args.length(); i++) {
-                    variableArgs[i] = args.get(i);
-                    // Translate null JSONObject to null
-                    if (JSONObject.NULL.equals(variableArgs[i])) {
-                        variableArgs[i] = null;
-                    }
-                }
-                variableArgs[variableArgs.length - 1] = cbContext;
-                Class<?> r = methodToExecute.getReturnType();
-                if (r == boolean.class) {
-                    return (Boolean) methodToExecute.invoke(this, variableArgs);
-                } else {
-                    methodToExecute.invoke(this, variableArgs);
+            if (methodToExecute == null) {
+                cbContext.error(ChromecastUtilities.createError("invalid_parameter", "Unknown or unsupported cast action: " + action));
+                return true;
+            }
+            variableArgs[variableArgs.length - 1] = cbContext;
+            Class<?> r = methodToExecute.getReturnType();
+            if (r == boolean.class) {
+                Object result = methodToExecute.invoke(this, variableArgs);
+                if (Boolean.TRUE.equals(result)) {
                     return true;
                 }
+                cbContext.error(ChromecastUtilities.createError("session_error", "Cast action failed: " + action));
+                return true;
             } else {
-                return false;
+                methodToExecute.invoke(this, variableArgs);
+                return true;
             }
-        } catch (IllegalAccessException | IllegalArgumentException | InvocationTargetException e) {
-            e.printStackTrace();
-            return false;
+        } catch (Exception e) {
+            Timber.tag(TAG).e(e, "Failed to execute cast action: %s", action);
+            cbContext.error(ChromecastUtilities.createError("invalid_parameter", "Failed to execute cast action: " + action));
+            return true;
         }
+    }
+
+    private static Object coerceArgument(Object arg, Type targetType) {
+        if (arg == null) {
+            return null;
+        }
+        if (!(targetType instanceof Class)) {
+            return null;
+        }
+        Class<?> target = (Class<?>) targetType;
+        if (target.isInstance(arg)) {
+            return arg;
+        }
+        if (arg instanceof Number) {
+            Number number = (Number) arg;
+            if (target == Integer.class || target == int.class) {
+                return number.intValue();
+            }
+            if (target == Long.class || target == long.class) {
+                return number.longValue();
+            }
+            if (target == Double.class || target == double.class) {
+                return number.doubleValue();
+            }
+            if (target == Float.class || target == float.class) {
+                return number.floatValue();
+            }
+        }
+        return null;
     }
 
     /**
@@ -306,8 +341,11 @@ public final class Chromecast implements IChromecast {
      * @return true for cordova
      */
     public boolean addMessageListener(String namespace, JavascriptCallback javascriptCallback) {
-        chromecastSession.addMessageListener(namespace);
-        javascriptCallback.success();
+        if (chromecastSession != null && chromecastSession.addMessageListener(namespace)) {
+            javascriptCallback.success();
+        } else {
+            javascriptCallback.error("session_error");
+        }
         return true;
     }
 

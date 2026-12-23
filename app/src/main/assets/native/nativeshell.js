@@ -129,17 +129,27 @@ window.NativeShell = {
     },
 
     async execCast(action, args, callback) {
+        // Correlate every native call with its own callback. Keying only by action dropped or
+        // mixed up concurrent calls (for example multiple sendMessage requests) and could leave
+        // the web app waiting for a response that never arrived.
+        this.castRequestNonce = this.castRequestNonce || `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+        this.castRequestId = (this.castRequestId || 0) + 1;
+        const requestId = `${this.castRequestNonce}-${this.castRequestId}`;
         this.castCallbacks = this.castCallbacks || {};
-        this.castCallbacks[action] = callback;
-        window.NativeInterface.execCast(action, JSON.stringify(args));
+        if (typeof callback === 'function') {
+            this.castCallbacks[requestId] = callback;
+        }
+        window.NativeInterface.execCast(action, JSON.stringify(args), requestId);
     },
 
-    async castCallback(action, keep, err, result) {
+    async castCallback(requestId, keep, err, result) {
         const callbacks = this.castCallbacks || {};
-        const callback = callbacks[action];
-        callback && callback(err || null, result);
+        const callback = callbacks[requestId];
+        if (typeof callback === 'function') {
+            callback(err || null, result);
+        }
         if (!keep) {
-            delete callbacks[action];
+            delete callbacks[requestId];
         }
     }
 };

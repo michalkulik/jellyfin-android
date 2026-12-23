@@ -1,6 +1,8 @@
 package org.jellyfin.mobile.player.cast;
 
 import android.app.Activity;
+import android.os.Handler;
+import android.os.Looper;
 
 import androidx.annotation.NonNull;
 
@@ -15,7 +17,9 @@ import com.google.android.gms.cast.framework.CastSession;
 import com.google.android.gms.cast.framework.media.MediaQueue;
 import com.google.android.gms.cast.framework.media.RemoteMediaClient;
 import com.google.android.gms.cast.framework.media.RemoteMediaClient.MediaChannelResult;
+import com.google.android.gms.common.api.CommonStatusCodes;
 import com.google.android.gms.common.api.ResultCallback;
+import com.google.android.gms.common.api.Status;
 
 import org.jellyfin.mobile.bridge.JavascriptCallback;
 import org.json.JSONArray;
@@ -24,11 +28,32 @@ import org.json.JSONObject;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Set;
+
+import timber.log.Timber;
 
 /*
  * All of the Chromecast session specific functions should start here.
  */
 public class ChromecastSession {
+    /**
+     * Timeout used to resolve media/queue callbacks when the receiver does not send a queue update.
+     */
+    private static final long QUEUE_FALLBACK_TIMEOUT_MS = 3000L;
+    /**
+     * Number of retries for messages that fail while the Cast channel is still connecting.
+     */
+    private static final int MAX_SEND_RETRIES = 4;
+
+    /**
+     * Shared handler for timeouts posted by this session.
+     */
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    /**
+     * Separate handler for retrying commands while the Cast channel is still connecting.
+     */
+    private final Handler retryHandler = new Handler(Looper.getMainLooper());
     /**
      * The current context.
      */
@@ -45,6 +70,16 @@ public class ChromecastSession {
      * The current session's client for controlling playback.
      */
     private RemoteMediaClient client;
+    /**
+     * Registered media client callback and cast listener, kept so they can be unregistered on session end.
+     */
+    private RemoteMediaClient.Callback mediaClientCallback;
+    private Cast.Listener castListener;
+    /**
+     * Namespaces requested by the web client and namespaces successfully registered on the session.
+     */
+    private final Set<String> requestedMessageNamespaces = new HashSet<>();
+    private final Set<String> registeredMessageNamespaces = new HashSet<>();
     /**
      * Indicates whether we are requesting media or not.
      */
@@ -78,28 +113,47 @@ public class ChromecastSession {
      *
      * @param castSession the session to use
      */
+    public boolean hasSession() {
+        return session != null;
+    }
+
+    /**
+     * Returns whether the given session is the session currently controlled by this object.
+     */
+    public boolean isCurrentSession(CastSession castSession) {
+        return castSession != null && castSession.equals(session);
+    }
+
     public void setSession(CastSession castSession) {
+        if (activity == null) {
+            return;
+        }
         activity.runOnUiThread(() -> {
             if (castSession == null) {
-                session = null;
-                client = null;
+                detachSession();
                 return;
             }
-            if (castSession.equals(session)) {
-                // Don't client and listeners if session did not change
+            if (castSession.equals(session) && client != null) {
+                // Session did not change and its client is still usable.
                 return;
             }
+
+            detachSession();
             session = castSession;
             client = session.getRemoteMediaClient();
             if (client == null) {
+                Timber.w("Cast session has no RemoteMediaClient yet");
                 return;
             }
             setupQueue();
-            client.registerCallback(new RemoteMediaClient.Callback() {
+            mediaClientCallback = new RemoteMediaClient.Callback() {
                 private Integer prevItemId;
 
                 @Override
                 public void onStatusUpdated() {
+                    if (client == null) {
+                        return;
+                    }
                     MediaStatus status = client.getMediaStatus();
                     if (requestingMedia
                             || queueStatusUpdatedCallback != null
@@ -118,7 +172,10 @@ public class ChromecastSession {
                             clientListener.onMediaUpdate(createMediaObject(MediaStatus.IDLE_REASON_FINISHED));
                             shouldSkipUpdate = true;
                         }
-                        if (prevItemId != null && prevItemId != status.getCurrentItemId() && mediaQueueCallback.getCurrentItemIndex() != -1) {
+                        if (prevItemId != null
+                                && prevItemId != status.getCurrentItemId()
+                                && mediaQueueCallback != null
+                                && mediaQueueCallback.getCurrentItemIndex() != -1) {
                             // The currentItem has changed, so update the current queue items
                             setQueueReloadCallback(() -> prevItemId = status.getCurrentItemId());
                             mediaQueueCallback.refreshQueueItems();
@@ -139,8 +196,9 @@ public class ChromecastSession {
                         setQueueStatusUpdatedCallback(null);
                     }
                 }
-            });
-            session.addCastListener(new Cast.Listener() {
+            };
+            client.registerCallback(mediaClientCallback);
+            castListener = new Cast.Listener() {
                 @Override
                 public void onApplicationStatusChanged() {
                     clientListener.onSessionUpdate(createSessionObject());
@@ -153,8 +211,10 @@ public class ChromecastSession {
 
                 @Override
                 public void onApplicationDisconnected(int i) {
-                    clientListener.onSessionEnd(
-                            ChromecastUtilities.createSessionObject(session, "stopped"));
+                    if (session != null) {
+                        clientListener.onSessionEnd(
+                                ChromecastUtilities.createSessionObject(session, "stopped"));
+                    }
                 }
 
                 @Override
@@ -171,26 +231,81 @@ public class ChromecastSession {
                 public void onVolumeChanged() {
                     clientListener.onSessionUpdate(createSessionObject());
                 }
-            });
+            };
+            session.addCastListener(castListener);
+            if (session.isConnected()) {
+                try {
+                    // Ask the receiver for its current state, which is important after rejoining an
+                    // already running session (media may have been started by another sender).
+                    session.requestStatus();
+                } catch (IOException | RuntimeException e) {
+                    Timber.w(e, "Failed to request Cast session status");
+                }
+            }
         });
+    }
+
+    private void detachSession() {
+        if (client != null && mediaClientCallback != null) {
+            try {
+                client.unregisterCallback(mediaClientCallback);
+            } catch (RuntimeException e) {
+                Timber.w(e, "Failed to unregister RemoteMediaClient callback");
+            }
+        }
+        if (session != null && castListener != null) {
+            try {
+                session.removeCastListener(castListener);
+            } catch (RuntimeException e) {
+                Timber.w(e, "Failed to remove Cast listener");
+            }
+        }
+        session = null;
+        client = null;
+        mediaClientCallback = null;
+        castListener = null;
+        mediaQueueCallback = null;
+        queueReloadCallback = null;
+        queueStatusUpdatedCallback = null;
+        requestingMedia = false;
+        lastMediaObject = null;
+        ChromecastUtilities.setQueueItems(new JSONArray());
+        requestedMessageNamespaces.clear();
+        registeredMessageNamespaces.clear();
+        handler.removeCallbacksAndMessages(null);
     }
 
     /**
      * Adds a message listener if one does not already exist.
      *
      * @param namespace namespace
+     * @return true when the listener was registered (or the session is connected)
      */
-    public void addMessageListener(String namespace) {
-        if (client == null || session == null) {
+    public boolean addMessageListener(String namespace) {
+        if (activity == null || session == null) {
+            return false;
+        }
+        requestedMessageNamespaces.add(namespace);
+        if (registeredMessageNamespaces.contains(namespace)) {
+            return true;
+        }
+        activity.runOnUiThread(() -> registerMessageCallback(namespace));
+        return session.isConnected();
+    }
+
+    private void registerMessageCallback(String namespace) {
+        if (session == null || !session.isConnected()) {
             return;
         }
-        activity.runOnUiThread(() -> {
-            try {
-                session.setMessageReceivedCallbacks(namespace, clientListener);
-            } catch (IOException e) {
-                e.printStackTrace();
-            }
-        });
+        try {
+            // CastSession silently ignores this call while the underlying Cast client is not
+            // connected yet, so it is safe (and necessary) to call it again right before sending.
+            session.setMessageReceivedCallbacks(namespace, clientListener);
+            registeredMessageNamespaces.add(namespace);
+        } catch (IOException | RuntimeException e) {
+            registeredMessageNamespaces.remove(namespace);
+            Timber.w(e, "Failed to register Cast message listener for %s", namespace);
+        }
     }
 
     /**
@@ -201,17 +316,61 @@ public class ChromecastSession {
      * @param callback  called with success or error
      */
     public void sendMessage(String namespace, String message, JavascriptCallback callback) {
-        if (client == null || session == null) {
+        if (activity == null || session == null) {
             callback.error("session_error");
             return;
         }
-        activity.runOnUiThread(() -> session.sendMessage(namespace, message).setResultCallback(result -> {
-            if (result.isSuccess()) {
-                callback.success();
-            } else {
-                callback.error(result.toString());
+        final CastSession targetSession = session;
+        activity.runOnUiThread(() -> sendMessageWithRetry(targetSession, namespace, message, callback, 0));
+    }
+
+    private void sendMessageWithRetry(CastSession targetSession, String namespace, String message, JavascriptCallback callback, int attempt) {
+        if (session == null || session != targetSession || activity == null) {
+            callback.error("session_error");
+            return;
+        }
+        try {
+            // The listener may have been requested before the Cast channel was ready, and
+            // CastSession silently drops registrations made before the channel is connected.
+            if (requestedMessageNamespaces.contains(namespace)) {
+                registerMessageCallback(namespace);
             }
-        }));
+            session.sendMessage(namespace, message).setResultCallback(result -> {
+                if (result.isSuccess()) {
+                    callback.success();
+                } else if (attempt < MAX_SEND_RETRIES && isTransientSendFailure(result)) {
+                    scheduleSendRetry(targetSession, namespace, message, callback, attempt, result.toString());
+                } else {
+                    callback.error(result.toString());
+                }
+            });
+        } catch (RuntimeException e) {
+            Timber.w(e, "Failed to send Cast message on %s", namespace);
+            if (attempt < MAX_SEND_RETRIES) {
+                scheduleSendRetry(targetSession, namespace, message, callback, attempt, "CHANNEL_ERROR");
+            } else {
+                callback.error("CHANNEL_ERROR");
+            }
+        }
+    }
+
+    private void scheduleSendRetry(CastSession targetSession, String namespace, String message, JavascriptCallback callback, int attempt, String error) {
+        long delayMs = 250L * (1L << attempt);
+        retryHandler.postDelayed(() -> {
+            if (activity == null) {
+                callback.error(error);
+                return;
+            }
+            activity.runOnUiThread(() -> sendMessageWithRetry(targetSession, namespace, message, callback, attempt + 1));
+        }, delayMs);
+    }
+
+    private static boolean isTransientSendFailure(Status status) {
+        int code = status.getStatusCode();
+        return code == CommonStatusCodes.API_NOT_CONNECTED
+                || code == CommonStatusCodes.NETWORK_ERROR
+                || code == CommonStatusCodes.TIMEOUT
+                || code == CommonStatusCodes.INTERNAL_ERROR;
     }
 
     /* ------------------------------------   MEDIA FNs   ------------------------------------------- */
@@ -231,7 +390,7 @@ public class ChromecastSession {
      * @param callback       called with success or error
      */
     public void loadMedia(String contentId, JSONObject customData, String contentType, long duration, String streamType, boolean autoPlay, double currentTime, JSONObject metadata, JSONObject textTrackStyle, JavascriptCallback callback) {
-        if (client == null || session == null) {
+        if (client == null || session == null || activity == null) {
             callback.error("session_error");
             return;
         }
@@ -244,12 +403,33 @@ public class ChromecastSession {
                     .build();
 
             requestingMedia = true;
-            setQueueReloadCallback(() -> callback.success(createMediaObject()));
-            client.load(loadRequest).setResultCallback(result -> {
+            final boolean[] completed = {false};
+            final Runnable fallback = () -> {
+                if (completed[0] || client == null) {
+                    return;
+                }
+                completed[0] = true;
                 requestingMedia = false;
-                if (!result.getStatus().isSuccess()) {
+                setQueueReloadCallback(null);
+                callback.success(createMediaObject());
+            };
+            setQueueReloadCallback(() -> {
+                if (completed[0]) {
+                    return;
+                }
+                completed[0] = true;
+                requestingMedia = false;
+                handler.removeCallbacks(fallback);
+                callback.success(createMediaObject());
+            });
+            handler.postDelayed(fallback, QUEUE_FALLBACK_TIMEOUT_MS);
+            client.load(loadRequest).setResultCallback(result -> {
+                if (!result.getStatus().isSuccess() && !completed[0]) {
+                    completed[0] = true;
+                    requestingMedia = false;
                     callback.error("session_error");
                     setQueueReloadCallback(null);
+                    handler.removeCallbacks(fallback);
                 }
             });
         });
@@ -484,7 +664,11 @@ public class ChromecastSession {
         }
 
         private int getCurrentItemIndex() {
-            return queue.indexOfItemWithId(client.getMediaStatus().getCurrentItemId());
+            MediaStatus status = client.getMediaStatus();
+            if (status == null) {
+                return -1;
+            }
+            return queue.indexOfItemWithId(status.getCurrentItemId());
         }
 
         /**
@@ -583,7 +767,7 @@ public class ChromecastSession {
      * @param callback         called with success or error
      */
     public void queueLoad(JSONObject queueLoadRequest, JavascriptCallback callback) {
-        if (client == null || session == null) {
+        if (client == null || session == null || activity == null) {
             callback.error("session_error");
             return;
         }
@@ -604,15 +788,37 @@ public class ChromecastSession {
                 } catch (JSONException ignored) {
                 }
 
-                setQueueReloadCallback(() -> callback.success(createMediaObject()));
+                final boolean[] completed = {false};
+                final Runnable fallback = () -> {
+                    if (completed[0]) {
+                        return;
+                    }
+                    completed[0] = true;
+                    setQueueReloadCallback(null);
+                    callback.success(createMediaObject());
+                };
+                setQueueReloadCallback(() -> {
+                    if (completed[0]) {
+                        return;
+                    }
+                    completed[0] = true;
+                    handler.removeCallbacks(fallback);
+                    callback.success(createMediaObject());
+                });
+                handler.postDelayed(fallback, QUEUE_FALLBACK_TIMEOUT_MS);
                 client.queueLoad(items, startIndex, repeatMode, playPosition, customData).setResultCallback(result -> {
-                    if (!result.getStatus().isSuccess()) {
+                    if (!result.getStatus().isSuccess() && !completed[0]) {
+                        completed[0] = true;
                         callback.error("session_error");
                         setQueueReloadCallback(null);
+                        handler.removeCallbacks(fallback);
                     }
                 });
             } catch (JSONException e) {
                 callback.error(ChromecastUtilities.createError("invalid_parameter", e.getMessage()));
+            } catch (RuntimeException e) {
+                Timber.w(e, "Failed to load cast queue");
+                callback.error("session_error");
             }
         });
     }
@@ -664,7 +870,7 @@ public class ChromecastSession {
             try {
                 session.setVolume(volume);
                 callback.success();
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException e) {
                 callback.error("CHANNEL_ERROR");
             }
         });
@@ -685,7 +891,7 @@ public class ChromecastSession {
             try {
                 session.setMute(muted);
                 callback.success();
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException e) {
                 callback.error("CHANNEL_ERROR");
             }
         });
@@ -708,7 +914,7 @@ public class ChromecastSession {
                 JSONObject errorResult = result.getCustomData();
                 String error = errorMsg;
                 if (errorResult != null) {
-                    error += "\nError details: " + errorMsg;
+                    error += "\nError details: " + errorResult;
                 }
                 callback.error(error);
             }
@@ -720,6 +926,11 @@ public class ChromecastSession {
     }
 
     public void destroy() {
+        if (activity != null) {
+            activity.runOnUiThread(this::detachSession);
+        } else {
+            detachSession();
+        }
         activity = null;
     }
 
