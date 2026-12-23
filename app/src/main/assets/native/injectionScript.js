@@ -1,8 +1,9 @@
 (() => {
+    const cacheBust = Date.now();
     const scripts = [
-        '/native/nativeshell.js',
-        '/native/EventEmitter.js',
-        document.currentScript.src.concat('?deferred=true&ts=', Date.now())
+        `/native/nativeshell.js?v=${cacheBust}`,
+        `/native/EventEmitter.js?v=${cacheBust}`,
+        document.currentScript.src.concat('?deferred=true&ts=', cacheBust)
     ];
     for (const script of scripts) {
         const scriptElement = document.createElement('script');

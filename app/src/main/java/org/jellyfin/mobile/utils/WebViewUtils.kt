@@ -87,4 +87,10 @@ fun WebViewAssetLoader.AssetsPathHandler.inject(path: String): WebResourceRespon
     if (path.endsWith(".js", ignoreCase = true)) {
         mimeType = "application/javascript"
     }
+    // Never let the WebView cache bridge/script assets across app updates: a stale nativeshell.js
+    // can fail to call the current native interface and break features like Chromecast.
+    responseHeaders = mapOf(
+        "Cache-Control" to "no-store, no-cache, must-revalidate",
+        "Pragma" to "no-cache",
+    )
 }

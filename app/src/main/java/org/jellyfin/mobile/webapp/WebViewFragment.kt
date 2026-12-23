@@ -1,5 +1,6 @@
 package org.jellyfin.mobile.webapp
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Rect
 import android.net.Uri
@@ -23,6 +24,7 @@ import androidx.lifecycle.withResumed
 import androidx.webkit.WebViewAssetLoader.AssetsPathHandler
 import androidx.webkit.WebViewCompat
 import kotlinx.coroutines.launch
+import org.jellyfin.mobile.BuildConfig
 import org.jellyfin.mobile.MainViewModel
 import org.jellyfin.mobile.R
 import org.jellyfin.mobile.app.AppPreferences
@@ -226,6 +228,14 @@ class WebViewFragment : Fragment(), BackPressInterceptor, JellyfinWebChromeClien
         webViewBinding = null
     }
 
+    private fun clearCacheOnVersionChange(webView: WebView) {
+        val prefs = requireContext().getSharedPreferences("webview_cache", Context.MODE_PRIVATE)
+        if (prefs.getInt("last_version_code", -1) != BuildConfig.VERSION_CODE) {
+            webView.clearCache(true)
+            prefs.edit().putInt("last_version_code", BuildConfig.VERSION_CODE).apply()
+        }
+    }
+
     private fun WebView.initialize() {
         if (!appPreferences.ignoreWebViewChecks && isOutdated()) { // Check WebView version
             showOutdatedWebViewDialog(this)
@@ -243,6 +253,7 @@ class WebViewFragment : Fragment(), BackPressInterceptor, JellyfinWebChromeClien
         webViewClient = jellyfinWebViewClient
         webChromeClient = JellyfinWebChromeClient(this@WebViewFragment)
         settings.applyDefault()
+        clearCacheOnVersionChange(this)
         addJavascriptInterface(NativeInterface(requireContext()), "NativeInterface")
         addJavascriptInterface(nativePlayer, "NativePlayer")
         addJavascriptInterface(externalPlayer, "ExternalPlayer")

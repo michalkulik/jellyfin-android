@@ -227,6 +227,12 @@ class NativeInterface(private val context: Context) : KoinComponent {
     }
 
     @JavascriptInterface
+    fun execCast(action: String, args: String) {
+        // Compatibility for a cached pre-0.3.21 nativeshell.js that keys callbacks by action name.
+        emitEvent(ActivityEvent.CastMessage(action, JSONArray(args), action))
+    }
+
+    @JavascriptInterface
     fun execCast(action: String, args: String, requestId: String) {
         emitEvent(ActivityEvent.CastMessage(action, JSONArray(args), requestId))
     }
